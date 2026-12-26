@@ -211,12 +211,13 @@ function welcome() {
 const VIEWS = {
   budget() {
     const spent = spentByCat(month), cats = spendCats(), total = sum(cats.map(c => c.budget || 0)), used = sum(Object.values(spent));
-    const row = c => { const s = spent[c.id] || 0, b = c.budget || 0; return `<button class="item" data-a="cat:${esc(c.id)}"><div class="row"><span class="t">${esc(c.name)}</span><span class="num">${b ? `<b class="${s > b ? 'neg' : ''}">${money(Math.abs(b - s))}</b> <span class="mute sm">${s > b ? 'over' : 'left'}</span>` : money(s)}</span></div>${b ? meter(s, b) : ''}<div class="s">${b ? `${money(s)} of ${money(b)}` : 'No budget set'}</div></button>`; };
-    return head('Categories') + monthBar() + `<section class="card stats" style="margin-bottom:14px">${stat('Budgeted', money(total))}${stat('Spent', money(used))}${total ? stat(total - used < 0 ? 'Over' : 'Left', money(Math.abs(total - used)), total - used < 0 ? 'neg' : 'pos') : ''}</section>
-    <div class="grid tiles">${groups().map(g => `<section class="card list"><h2>${esc(g)}</h2>${cats.filter(c => (c.group || 'Everyday') === g).map(row).join('')}</section>`).join('')}
+    const row = c => { const s = spent[c.id] || 0, b = c.budget || 0; return `<button class="item" data-a="cat:${esc(c.id)}"><div class="row"><span class="t name">${esc(c.name)}${icon('edit')}</span><span class="num">${b ? `<b class="${s > b ? 'neg' : ''}">${money(Math.abs(b - s))}</b> <span class="mute sm">${s > b ? 'over' : 'left'}</span>` : money(s)}</span></div>${b ? meter(s, b) : ''}<div class="s">${b ? `${money(s)} of ${money(b)}` : 'No budget set'}</div></button>`; };
+    const addTo = (label, g) => `<button class="item link" data-a="newcat:${esc(g)}">+ Add ${g ? `to ${esc(label)}` : 'an income type'}</button>`;
+    return head('Categories', `<button data-a="cat" aria-label="Add a category">${icon('plus')}</button>`) + monthBar() + `<section class="card stats" style="margin-bottom:14px">${stat('Budgeted', money(total))}${stat('Spent', money(used))}${total ? stat(total - used < 0 ? 'Over' : 'Left', money(Math.abs(total - used)), total - used < 0 ? 'neg' : 'pos') : ''}</section>
+    <div class="grid tiles">${groups().map(g => `<section class="card list"><div class="row"><h2>${esc(g)}</h2><button class="link" data-a="groupedit:${esc(g)}">Rename</button></div>${cats.filter(c => (c.group || 'Everyday') === g).map(row).join('')}${addTo(g, g)}</section>`).join('')}
     ${spent[''] ? `<section class="card"><h2>Uncategorized</h2><div class="row"><span class="mute">Spending with no category</span><b class="num">${money(spent[''])}</b></div></section>` : ''}
-    <section class="card list"><h2>Income</h2>${S.cats.filter(c => c.kind === 'in').map(c => `<button class="item" data-a="cat:${esc(c.id)}"><div class="row"><span class="t">${esc(c.name)}</span><span class="num">${money(sum(inMonth(month).filter(t => t.type === 'in').flatMap(parts).filter(p => p.cat === c.id).map(p => p.amt)))}</span></div></button>`).join('')}</section></div>
-    <p class="center" style="margin-top:16px"><button class="soft" data-a="cat">Add a category</button></p>`;
+    <section class="card list"><h2>Income</h2>${S.cats.filter(c => c.kind === 'in').map(c => `<button class="item" data-a="cat:${esc(c.id)}"><div class="row"><span class="t name">${esc(c.name)}${icon('edit')}</span><span class="num">${money(sum(inMonth(month).filter(t => t.type === 'in').flatMap(parts).filter(p => p.cat === c.id).map(p => p.amt)))}</span></div></button>`).join('')}${addTo('income', '')}</section></div>
+    <p class="center" style="margin-top:16px"><button class="soft" data-a="cat">Add a category or group</button></p>`;
   },
 
   insights() {
@@ -329,6 +330,7 @@ function open(name, arg, extra = {}) {
   if (name === 'tx') { syncTx(); if (!arg) $('#t-amt').focus(); }
 }
 const catOptions = (type, v) => { const o = l => l.map(c => `<option value="${esc(c.id)}" ${c.id === v ? 'selected' : ''}>${esc(c.name)}</option>`).join(''); const inc = `<optgroup label="Income">${o(S.cats.filter(c => c.kind === 'in'))}</optgroup>`; const sp = groups().map(g => `<optgroup label="${esc(type === 'in' ? 'Refund: ' + g : g)}">${o(spendCats().filter(c => (c.group || 'Everyday') === g))}</optgroup>`).join(''); return `<option value="">Uncategorized</option>` + (type === 'in' ? inc + sp : sp); };
+const pickCat = (type, v) => catOptions(type, v) + '<option value="+new">+ New category…</option>';
 const acctOptions = v => S.accts.filter(a => !a.closed || a.id === v).map(a => `<option value="${esc(a.id)}" ${a.id === v ? 'selected' : ''}>${esc(a.name)}</option>`).join('');
 const splitRow = (p = {}) => `<div class="split"><select name="s-cat" aria-label="Split category">${catOptions(F.type, p.cat)}</select><input name="s-amt" inputmode="decimal" placeholder="0.00" aria-label="Split amount" value="${p.amt ? plain(p.amt) : ''}"><button type="button" data-a="unsplit" aria-label="Remove this part">${icon('x')}</button></div>`;
 
@@ -343,7 +345,7 @@ const SHEETS = {
     ${d ? `<input type="radio" name="type" value="out" checked hidden>` : `<div class="seg" role="radiogroup" aria-label="Type">${types.map(([k, l]) => `<label><input type="radio" name="type" value="${k}" ${k === v.type ? 'checked' : ''}>${l}</label>`).join('')}</div>`}
     <input id="t-amt" name="amt" class="amount" inputmode="decimal" autocomplete="off" placeholder="0.00" aria-label="Amount" value="${v.amt ? plain(v.amt) : ''}">
     <div class="nomove"><label class="f">Payee<input id="t-payee" name="payee" value="${esc(v.payee)}" autocomplete="off" maxlength="80" placeholder="Who was it with?"></label><div class="chips" id="chips" style="margin-top:8px"></div></div>
-    <div class="nomove" id="one"><label class="f"><span class="row" style="color:var(--mute)">Category<span id="left" class="pos"></span></span><select id="t-cat" name="cat">${catOptions(v.type, v.cat)}</select></label></div>
+    <div class="nomove" id="one"><label class="f"><span class="row" style="color:var(--mute)">Category<span id="left" class="pos"></span></span><select id="t-cat" name="cat">${pickCat(v.type, v.cat)}</select></label><div id="newcat" class="two" style="margin-top:10px" hidden><label class="f">New category<input id="t-new" name="newcat" maxlength="40" autocomplete="off"></label><label class="f" id="t-newg-l">Group<select id="t-newg" name="newgroup">${options(groups().length ? groups() : ['Everyday'], 'Everyday')}</select></label></div></div>
     <div class="nomove"><div id="splits">${(v.splits || []).map(splitRow).join('')}</div><div class="row"><button type="button" class="soft sm" style="flex:none" data-a="split">Split across categories</button><span id="splitleft" class="sm mute"></span></div></div>
     <div class="two"><label class="f"><span class="mute" id="acc-l">Account</span><select id="t-acc" name="acc">${acctOptions(v.acc)}</select></label><label class="f onlymove">To<select id="t-to" name="to">${acctOptions(v.to || open.find(a => a.id !== v.acc)?.id)}</select></label>
     <label class="f nomove">Date<input id="t-date" name="date" type="date" value="${v.date || today()}" required></label></div><label class="f onlymove">Date<input id="t-date2" type="date" value="${v.date || today()}"></label>
@@ -352,11 +354,14 @@ const SHEETS = {
     ${rec ? '<p class="sm mute">Changes here also apply to future repeats.</p>' : ''}${foot(t ? del('deltx', 'Tap to confirm') : '')}</form>`;
   },
   cat() {
-    const c = S.cat[F.arg] || { kind: 'out', group: 'Everyday' };
+    const c = S.cat[F.arg] || { kind: F.group === '' ? 'in' : 'out', group: F.group || 'Everyday' };
     return `<form><h2 id="sheet-title">${F.arg ? 'Edit category' : 'Add a category'}</h2>${field('name', 'Name', c.name, 'required maxlength="40"')}
     <label class="f">Used for<select id="c-kind" name="kind"><option value="out">Spending</option><option value="in" ${c.kind === 'in' ? 'selected' : ''}>Income</option></select></label>
-    <div class="two" id="c-spend" ${c.kind === 'in' ? 'hidden' : ''}>${field('group', 'Group', c.group || 'Everyday', 'list="gl" maxlength="30"')}${field('budget', 'Monthly budget', c.budget ? plain(c.budget) : '', 'inputmode="decimal" placeholder="None"')}<datalist id="gl">${options(groups())}</datalist></div>
+    <div class="two" id="c-spend" ${c.kind === 'in' ? 'hidden' : ''}>${field('group', 'Group', c.group || 'Everyday', 'list="gl" maxlength="30" autocomplete="off"')}${field('budget', 'Monthly budget', c.budget ? plain(c.budget) : '', 'inputmode="decimal" placeholder="None"')}<datalist id="gl">${options(groups())}</datalist><p class="sm mute" style="grid-column:1/-1">Type a new group name to start a new group.</p></div>
     ${F.arg ? `<button type="button" class="soft" data-a="seecat:${esc(F.arg)}">See transactions</button>` : ''}${foot(F.arg ? del('delcat', 'Tap to confirm') : '')}</form>`;
+  },
+  groupedit() {
+    return `<form><h2 id="sheet-title">Rename group</h2>${field('name', 'Name', F.arg, 'required maxlength="30"')}<p class="sm mute">To move one category to another group, tap that category.</p>${foot()}</form>`;
   },
   acct() {
     const a = S.acct[F.arg], b = a ? balance(a) : 0;
@@ -378,13 +383,14 @@ const SHEETS = {
 function syncTx() {
   const f = sheet.querySelector('form'), type = f.elements.type.value;
   f.className = type;
-  if (type !== F.type) { const keep = $('#t-cat').value; F.type = type; $('#t-cat').innerHTML = catOptions(type, keep); for (const s of f.querySelectorAll('.split select')) s.innerHTML = catOptions(type, s.value); }
+  if (type !== F.type) { const keep = $('#t-cat').value; F.type = type; $('#t-cat').innerHTML = pickCat(type, keep); if (keep === '+new') $('#t-cat').value = keep; for (const s of f.querySelectorAll('.split select')) s.innerHTML = catOptions(type, s.value); }
   $('#acc-l').textContent = type === 'move' ? 'From' : 'Account';
   const q = $('#t-payee').value.trim().toLowerCase(), seen = new Set(), names = [];
   for (const t of S.tx) { const n = t.payee; if (n && !t.debt && t.type === type && !seen.has(n.toLowerCase()) && n.toLowerCase().includes(q) && n.toLowerCase() !== q) { seen.add(n.toLowerCase()); names.push(n); if (names.length > 5) break; } }
   $('#chips').innerHTML = F.debt ? '' : names.map(n => `<button type="button" data-a="payee" data-v="${esc(n)}">${esc(n)}</button>`).join('');
   const rows = [...f.querySelectorAll('.split')], total = parseAmount($('#t-amt').value) || 0; $('#one').hidden = rows.length > 0;
   if (rows.length) { const left = total - sum(rows.map(r => parseAmount(r.querySelector('input').value) || 0)); $('#splitleft').textContent = left ? `${money(Math.abs(left))} ${left > 0 ? 'left to assign' : 'too much'}` : 'Adds up'; } else $('#splitleft').textContent = '';
+  $('#newcat').hidden = $('#t-cat').value !== '+new'; $('#t-newg-l').hidden = type === 'in';
   const c = S.cat[$('#t-cat').value], m = (f.elements.date.value || today()).slice(0, 7);
   const left = c?.budget && type === 'out' ? c.budget - (spentByCat(m)[c.id] || 0) : null;
   $('#left').textContent = left === null ? '' : `${money(Math.abs(left))} ${left < 0 ? 'over' : 'left'}`; $('#left').className = left < 0 ? 'neg' : 'pos';
@@ -395,6 +401,7 @@ function fillFromPayee(name) {
   if (t) { if (S.cat[t.cat]) $('#t-cat').value = t.cat; if (S.acct[t.acc] && !S.acct[t.acc].closed) $('#t-acc').value = t.acc; }
 }
 
+const sameCat = (name, kind, but) => S.cats.find(c => c.id !== but && c.kind === kind && c.name.trim().toLowerCase() === name.trim().toLowerCase());
 /* Each returns a patch, or throws a sentence for the person. */
 const SAVE = {
   tx(v, f) {
@@ -406,13 +413,19 @@ const SAVE = {
     const splits = move ? [] : [...f.querySelectorAll('.split')].map(r => ({ cat: r.querySelector('select').value, amt: parseAmount(r.querySelector('input').value) || 0 })).filter(p => p.amt);
     if (splits.some(p => p.amt < 0)) throw 'Split amounts can’t be negative.';
     if (splits.length && sum(splits.map(p => p.amt)) !== amt) throw 'The split amounts need to add up to the total.';
-    const old = F.old, base = { type, amt, payee: move ? '' : v.payee.trim(), cat: move ? '' : splits.length ? splits[0].cat : v.cat, splits, acc: v.acc, to: move ? v.to : '', note: v.note.trim(), debt: move ? null : F.debt };
+    let cat = v.cat, made = null;
+    if (!move && !splits.length && cat === '+new') {
+      const name = v.newcat.trim(), kind = type === 'in' ? 'in' : 'out', dup = name && sameCat(name, kind); if (!name) throw 'Name the new category.';
+      cat = dup ? dup.id : F.id + 'c'; if (!dup) made = { [cat]: { name, kind, group: kind === 'in' ? '' : v.newgroup, budget: 0, debt: false, o: Date.now() } };
+    }
+    const old = F.old, base = { type, amt, payee: move ? '' : v.payee.trim(), cat: move ? '' : splits.length ? splits[0].cat : cat, splits, acc: v.acc, to: move ? v.to : '', note: v.note.trim(), debt: move ? null : F.debt };
     const patch = {}, rec = S.recs.find(r => r.id === old?.rec); let recId = rec && v.freq ? rec.id : null;
     if (v.freq) {
       recId ??= F.id + 'r';
       const same = rec && rec.freq === v.freq && old.date === date;
       patch.setup = { recs: { [recId]: { freq: v.freq, tpl: base, anchor: same ? rec.anchor : date, k: same ? rec.k : nextK(date, v.freq) } } };
     } else if (rec) patch.setup = { recs: { [rec.id]: null } };
+    if (made) patch.setup = { ...patch.setup, cats: made };
     const stay = F.dated || date !== F.opened; // an untouched date means the day it is saved, even if the sheet stayed open past midnight
     const when = stay ? date : today();
     patch[monthDoc(when)] = { tx: { [F.id]: { ...base, date: when, cleared: !!v.cleared, rec: recId, at: old?.at || Date.now() } } };
@@ -420,8 +433,12 @@ const SAVE = {
     return patch;
   },
   cat(v) {
+    const dup = sameCat(v.name, v.kind, F.id); if (dup) throw `You already have a category called ${dup.name}.`;
     const old = S.cat[F.arg], budget = v.budget ? parseAmount(v.budget) : 0; if (budget === null || budget < 0) throw 'Enter the budget as a number.';
     return { setup: { cats: { [F.id]: { name: v.name.trim(), kind: v.kind, group: v.kind === 'in' ? '' : v.group.trim() || 'Everyday', budget: v.kind === 'in' ? 0 : budget, debt: !!old?.debt, o: old?.o ?? Date.now() } } } };
+  },
+  groupedit(v) {
+    return { setup: { cats: Object.fromEntries(spendCats().filter(c => (c.group || 'Everyday') === F.arg).map(c => [c.id, { group: v.name.trim() }])) } };
   },
   acct(v) {
     const old = S.acct[F.arg]; let bal = v.bal ? parseAmount(v.bal) : 0; if (bal === null) throw 'Enter the balance as a number.';
@@ -471,9 +488,9 @@ const ACT = {
   month(n) { month = shiftMonth(month, Number(n)); shown = 150; render(); }, setmonth(m) { month = m; render(); },
   group(g) { openGroup = g; render(); }, more() { shown += 300; $('#list').innerHTML = txList(); }, clearcat() { catFilter = ''; render(); },
   tx(id) { const t = S.tx.find(x => x.id === id); open('tx', t?.id, { opened: today() }); }, move() { open('tx', '', { type: 'move', opened: today() }); }, pay(id) { open('tx', '', { debt: id, opened: today() }); },
-  cat(id) { open('cat', id); }, acct(id) { open('acct', id); }, debtedit(id) { open('debtedit', id); }, debt(id) { debtId = id; view = 'debt'; render(); scrollTo(0, 0); },
+  cat(id) { open('cat', id); }, newcat(group) { open('cat', '', { group }); }, groupedit(g) { open('groupedit', g); }, acct(id) { open('acct', id); }, debtedit(id) { open('debtedit', id); }, debt(id) { debtId = id; view = 'debt'; render(); scrollTo(0, 0); },
   close() { sheet.close(); }, seecat(id) { sheet.close(); view = 'tx'; catFilter = id; query = ''; render(); scrollTo(0, 0); },
-  split() { const el = $('#splits'), first = !el.children.length; if (first) el.insertAdjacentHTML('beforeend', splitRow({ cat: $('#t-cat').value })); el.insertAdjacentHTML('beforeend', splitRow()); syncTx(); },
+  split() { const el = $('#splits'), first = !el.children.length; if (first) el.insertAdjacentHTML('beforeend', splitRow({ cat: S.cat[$('#t-cat').value] ? $('#t-cat').value : '' })); el.insertAdjacentHTML('beforeend', splitRow()); syncTx(); },
   unsplit(_, b) { b.closest('.split').remove(); const r = sheet.querySelectorAll('.split'); if (r.length === 1) { $('#t-cat').value = r[0].querySelector('select').value; r[0].remove(); } syncTx(); },
   payee(_, b) { $('#t-payee').value = b.dataset.v; fillFromPayee(b.dataset.v); syncTx(); },
   deltx() { const t = F.old; remove({ [monthDoc(t.date)]: { tx: { [t.id]: null } } }, S.recs.some(r => r.id === t.rec) ? 'Deleted. Future repeats continue.' : 'Transaction deleted'); },

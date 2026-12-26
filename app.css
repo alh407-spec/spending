@@ -78,3 +78,5 @@ nav{padding-bottom:max(8px,env(safe-area-inset-bottom))}
 dialog{max-height:calc(100dvh - env(safe-area-inset-top) - 12px)}
 .foot{padding-bottom:max(18px,env(safe-area-inset-bottom))}
 body{-webkit-tap-highlight-color:transparent}
+.name svg{display:inline;width:15px;height:15px;margin-left:6px;vertical-align:-1px;color:var(--mute)}
+.link{color:var(--greentext);font-weight:600;padding:0}.item.link{padding:11px 0}.row>.link{flex:none}
