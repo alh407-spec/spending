@@ -467,7 +467,7 @@ function syncTx() {
 }
 function syncBill(changed) {
   const sub = $('#b-sub').checked; $('#b-trial-l').hidden = !sub; $('#b-due-l').textContent = sub && $('#b-trial').checked ? 'Trial ends' : 'Next due';
-  if (changed === 'b-sub' && !F.touched && S.cat.subs) $('#b-cat').value = sub ? 'subs' : '';
+  if (changed === 'b-sub' && !F.touched && S.cat.subs) $('#b-cat').value = sub ? 'subs' : HINTS.find(([id, re]) => S.cat[id]?.kind === 'out' && re.test($('#name').value))?.[0] || '';
 }
 function fillFromPayee(name) {
   if (F.touched) return;
@@ -588,7 +588,7 @@ function tidy(s) {
   const t = s.replace(/^(pos|debit card|visa|checkcard|recurring|ach|online|point of sale|card|contactless|interac)\b.{0,12}?\b(purchase|payment|debit|withdrawal|authorized on)\b( authorized on)?[ :-]*/i, '').replace(/\b(sq|tst|sp|py|pp|paypal) ?\*/gi, '').replace(/\b\d{1,2}\/\d{1,2}(\/\d{2,4})?\b/g, '').replace(/#? ?\b[x*\d-]{4,}\b/gi, '').replace(/#\s?\d+/g, '').replace(/\s{2,}/g, ' ').replace(/^[\s*\-:,]+|[\s*\-:,]+$/g, '') || s.trim() || 'Bank transaction';
   return (/[a-z]/.test(t) ? t : t.toLowerCase().replace(/(^|[\s\-&/.])([a-z\u00e0-\u024f])/g, (_, a, b) => a + b.toUpperCase()).replace(/\.Com\b/g, '.com')).slice(0, 80);
 }
-const HINTS = [['groceries', /grocer|supermarket|safeway|kroger|aldi|trader joe|whole ?foods|publix|wegmans|costco|loblaw|sobeys|food lion|h-?e-?b\b|instacart/i], ['dining', /restaurant|cafe|coffee|starbucks|mcdonald|chipotle|pizza|doordash|uber ?eats|grubhub|dunkin|taco|burger|chick-?fil/i], ['transport', /\buber\b|\blyft\b|shell|chevron|exxon|\bbp\b|fuel|gas station|parking|transit|sunoco|speedway/i], ['subs', /netflix|spotify|hulu|disney ?plus|apple\.com\/bill|youtube|audible|patreon|prime video/i], ['health', /pharmacy|\bcvs\b|walgreens|dental|medical|clinic/i], ['phone', /verizon|t-?mobile|comcast|xfinity|at&t|spectrum/i], ['utilities', /electric|\bpower\b|water|energy|utilit/i], ['insurance', /insurance|geico|progressive|state farm|allstate/i], ['pay', /payroll|direct dep|salary/i]];
+const HINTS = [['rent', /\brent\b|mortgage/i], ['groceries', /grocer|supermarket|safeway|kroger|aldi|trader joe|whole ?foods|publix|wegmans|costco|loblaw|sobeys|food lion|h-?e-?b\b|instacart/i], ['dining', /restaurant|cafe|coffee|starbucks|mcdonald|chipotle|pizza|doordash|uber ?eats|grubhub|dunkin|taco|burger|chick-?fil/i], ['transport', /\buber\b|\blyft\b|shell|chevron|exxon|\bbp\b|fuel|gas station|parking|transit|sunoco|speedway/i], ['subs', /netflix|spotify|hulu|disney ?plus|apple\.com\/bill|youtube|audible|patreon|prime video/i], ['health', /pharmacy|\bcvs\b|walgreens|dental|medical|clinic/i], ['phone', /verizon|t-?mobile|comcast|xfinity|at&t|spectrum/i], ['utilities', /electric|\bpower\b|water|energy|utilit/i], ['insurance', /insurance|geico|progressive|state farm|allstate/i], ['pay', /payroll|direct dep|salary/i]];
 const MOVING = /transfer|xfer|payment|pmt|autopay|thank you|epay/i;
 
 function suggest(row) {
@@ -744,6 +744,7 @@ document.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === 
 document.addEventListener('input', e => {
   if (e.target.id === 'q') { query = e.target.value; shown = 150; $('#list').innerHTML = txList(); }
   if (sheet.open && F.name === 'bill' && e.target.id === 'b-cat') F.touched = true;
+  if (sheet.open && F.name === 'bill' && e.target.id === 'name' && !F.touched) { const h = HINTS.find(([id, re]) => S.cat[id]?.kind === 'out' && re.test(e.target.value)); $('#b-cat').value = h ? h[0] : $('#b-sub').checked && S.cat.subs ? 'subs' : ''; }
   if (sheet.open && F.name === 'tx') { if (e.target.id === 't-cat') F.touched = true; if (e.target.id === 't-date' || e.target.id === 't-date2') { F.dated = true; $('#t-date').value = $('#t-date2').value = e.target.value; } if (e.target.id === 't-payee') fillFromPayee(e.target.value); syncTx(); }
 });
 document.addEventListener('change', async e => {
