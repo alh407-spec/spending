@@ -3,6 +3,8 @@
    setup      {accts, cats, debts, recs, prefs}, each a map of id -> record
    m-YYYY-MM  {tx: id -> transaction}
    A deleted record is stored as null.
+   recs hold everything that repeats: {freq, tpl, anchor, k, bill}. Occurrence k is the next one not yet logged.
+   bill is {sub, auto, trial}; an expense repeat without it is an automatic bill. A bill with auto false waits to be marked paid.
    Money is whole cents. */
 const $ = s => document.querySelector(s), main = $('#main'), sheet = $('#sheet');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -15,12 +17,14 @@ const shiftMonth = (m, n) => { const d = day(m); d.setMonth(d.getMonth() + n); r
 const fmtDate = (s, o) => day(s).toLocaleDateString(undefined, o);
 const sum = a => a.reduce((x, y) => x + y, 0);
 const CURRENCIES = ['USD', 'CAD', 'AUD', 'NZD', 'GBP', 'EUR', 'INR', 'ZAR', 'MXN', 'SGD', 'CHF'];
-const FREQ = { week: 'Every week', fortnight: 'Every 2 weeks', month: 'Every month', year: 'Every year' };
+const FREQ = { week: 'Every week', fortnight: 'Every 2 weeks', month: 'Every month', quarter: 'Every 3 months', half: 'Every 6 months', year: 'Every year' };
+const STEP = { month: 1, quarter: 3, half: 6, year: 12 };
 
 const ICON = {
   tag: 'M3 12V4h8l10 10-8 8z M7.5 8.5h.01', chart: 'M4 20V10 M10 20V4 M16 20v-8 M21 20H3', plus: 'M12 5v14 M5 12h14',
   list: 'M5 3h14v18l-3-2-2 2-2-2-2 2-2-2-3 2z M9 8h6 M9 12h6', bank: 'M3 9l9-6 9 6z M5 9v9 M10 9v9 M14 9v9 M19 9v9 M3 21h18',
   flag: 'M5 21V4 M5 4c5-3 8 3 14 0v10c-6 3-9-3-14 0', gear: 'M4 7h10 M18 7h2 M4 17h2 M10 17h10 M16 5v4 M8 15v4', left: 'M15 5l-7 7 7 7', right: 'M9 5l7 7-7 7',
+  bill: 'M6 3h12v18l-3-2-3 2-3-2-3 2z M9 8h6 M9 12h6', inbox: 'M12 3v11 M7.5 10l4.5 4.5 4.5-4.5 M4 15v5h16v-5',
   edit: 'M4 20l1-5L16 4l4 4L9 19z', x: 'M6 6l12 12 M18 6L6 18'
 };
 const icon = n => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="${ICON[n]}"/></svg>`;
@@ -28,7 +32,7 @@ const icon = n => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d
 /* ---------- store ---------- */
 const installed = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
 let offline = false, raw = {}, db = null, mode = 'wait', ready = false, stale = false, S = null;
-let view = 'budget', month = today().slice(0, 7), debtId = null, query = '', acctFilter = '', catFilter = '', openGroup = null, shown = 150, draft = null;
+let view = 'budget', month = today().slice(0, 7), debtId = null, query = '', acctFilter = '', catFilter = '', openGroup = null, shown = 150, billFilter = 'all', draft = null;
 let queue = Promise.resolve();
 const KINDS = ['accts', 'cats', 'debts', 'recs'];
 const monthDoc = date => 'm-' + date.slice(0, 7);
@@ -58,7 +62,10 @@ function write(patch) {
   const run = async () => {
     if (mode !== 'sample' && !ready) throw { code: 'loading' };
     const undo = {};
-    for (const d in patch) for (const k in patch[d]) for (const id in patch[d][k]) ((undo[d] ??= {})[k] ??= {})[id] = raw[d]?.[k]?.[id] ?? null;
+    for (const d in patch) for (const k in patch[d]) for (const id in patch[d][k]) {
+      const old = raw[d]?.[k]?.[id] ?? null, now = patch[d][k][id];
+      ((undo[d] ??= {})[k] ??= {})[id] = old && now && typeof old === 'object' && !Array.isArray(now) ? { ...Object.fromEntries(Object.keys(now).filter(x => !(x in old)).map(x => [x, null])), ...old } : old;   // a field this adds goes back to null
+    }
     for (const d in patch) {
       if (mode !== 'sample') {
         const ref = db.doc('ledger/' + d), had = !!raw[d];
@@ -111,7 +118,7 @@ function adopt() {
 function occurrence(anchor, freq, k) {
   const d = day(anchor);
   if (freq === 'week' || freq === 'fortnight') { d.setDate(d.getDate() + k * (freq === 'week' ? 7 : 14)); return iso(d); }
-  const n = d.getDate(); d.setDate(1); d.setMonth(d.getMonth() + k * (freq === 'year' ? 12 : 1));
+  const n = d.getDate(); d.setDate(1); d.setMonth(d.getMonth() + k * STEP[freq]);
   d.setDate(Math.min(n, new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate())); return iso(d);
 }
 const nextK = (anchor, freq) => { let k = 1; while (occurrence(anchor, freq, k) <= today()) k++; return k; };
@@ -120,10 +127,11 @@ async function repeat() {
   if (repeating) return; repeating = true;
   const patch = {}, recs = {};
   for (const r of S.recs) {
+    if (isBill(r) && !isAuto(r)) continue;   // waits to be marked paid
     let k = r.k, date;
     while ((date = occurrence(r.anchor, r.freq, k)) <= today()) {
-      const id = `r-${r.id}-${k}`, d = monthDoc(date);   // a fixed id, so nothing is added twice
-      if (raw[d]?.tx?.[id] === undefined) ((patch[d] ??= { tx: {} }).tx)[id] = { ...r.tpl, date, rec: r.id, cleared: false, at: Date.now() };
+      const id = payId(r, date), d = monthDoc(date);   // a fixed id, so nothing is added twice
+      if (raw[d]?.tx?.[id] === undefined) ((patch[d] ??= { tx: {} }).tx)[id] = { ...r.tpl, date, rec: r.id, due: date, cleared: false, at: Date.now() };
       k++;
     }
     if (k !== r.k) recs[r.id] = { k };
@@ -131,6 +139,30 @@ async function repeat() {
   try { if (Object.keys(recs).length) await write({ ...patch, setup: { recs } }); } catch { /* tried again next time the app opens */ }
   repeating = false;
 }
+
+/* ---------- bills ---------- */
+const payId = (r, due) => `r-${r.id}-${due}`;
+const isBill = r => r.tpl.type === 'out', isAuto = r => r.bill ? !!r.bill.auto : true, isSub = r => r.bill ? !!r.bill.sub : r.tpl.cat === 'subs';
+const dueOn = (r, k = r.k) => occurrence(r.anchor, r.freq, k), onTrial = r => !!r.bill?.trial && r.bill.trial === dueOn(r);
+const daysTo = (a, b = today()) => Math.round((day(a) - day(b)) / 864e5);
+const monthly = r => Math.round(r.tpl.amt * ({ week: 52 / 12, fortnight: 26 / 12 }[r.freq] || 1 / STEP[r.freq]));
+const bills = () => S.recs.filter(isBill).map(r => ({ r, due: dueOn(r) })).sort((a, b) => a.due < b.due ? -1 : a.due > b.due ? 1 : 0);
+const WEAK = new Set('payment payments bill bills online purchase card debit credit store market company service services subscription monthly the and inc llc com www autopay account transfer deposit bank check insurance loan city'.split(' '));
+const words = s => String(s || '').toLowerCase().replace(/['’]/g, '').split(/[^a-z\u00c0-\u024f]+/).filter(w => w.length > 2 && !WEAK.has(w));
+/* Do two names look like the same business? 2 for yes ("Netflix", "NETFLIX.COM 866-579 CA"), 1 for perhaps (they share a word), 0 for no. */
+function alike(a, b) {
+  const A = words(a), B = words(b); if (!A.length || !B.length) return 0;
+  const ja = A.join(''), jb = B.join('');
+  if (A.every(w => B.includes(w)) || (ja.length > 5 && jb.includes(ja)) || (jb.length > 5 && ja.includes(jb))) return 2;
+  return A.some(w => w.length > 3 && B.includes(w)) ? 1 : 0;
+}
+function billNotice() {
+  if (view === 'bills') return '';
+  const soon = bills().filter(b => daysTo(b.due) <= 3), wait = soon.filter(b => !isAuto(b.r) && !(onTrial(b.r) && b.due >= today())), late = wait.filter(b => b.due < today()), trial = soon.filter(b => onTrial(b.r) && b.due >= today());
+  const text = [trial.length && `${trial[0].r.tpl.payee} free trial ends ${near(trial[0].due)}.`, late.length ? `${late.length === 1 ? `${late[0].r.tpl.payee} is` : `${late.length} bills are`} overdue.` : wait.length && `${wait.length === 1 ? `${wait[0].r.tpl.payee} is` : `${wait.length} bills are`} due ${wait.length === 1 ? near(wait[0].due) : 'in the next 3 days'}.`].filter(Boolean).join(' ');
+  return text && `<div class="banner row"><span>${esc(text)}</span><button class="soft sm" data-a="go:bills">See bills</button></div>`;
+}
+const near = d => { const n = daysTo(d); return n === 0 ? 'today' : n === 1 ? 'tomorrow' : n === -1 ? 'yesterday' : 'on ' + fmtDate(d, { weekday: 'short', month: 'short', day: 'numeric' }); };
 
 /* ---------- sums ---------- */
 const money = c => new Intl.NumberFormat(undefined, { style: 'currency', currency: CURRENCIES.includes(S?.prefs.cur) ? S.prefs.cur : 'USD' }).format((Number(c) || 0) / 100);
@@ -170,7 +202,7 @@ function debtInfo(d) {
 const span = n => { const y = Math.floor(n / 12), m = n % 12; return [y && `${y} yr`, m && `${m} mo`].filter(Boolean).join(' '); };
 
 /* ---------- views ---------- */
-const TABS = [['budget', 'tag', 'Categories'], ['insights', 'chart', 'Insights'], ['+', 'plus', 'Add'], ['tx', 'list', 'Transactions'], ['accounts', 'bank', 'Accounts'], ['debts', 'flag', 'Debts'], ['settings', 'gear', 'Settings']];
+const TABS = [['budget', 'tag', 'Categories'], ['insights', 'chart', 'Insights'], ['+', 'plus', 'Add'], ['tx', 'list', 'Transactions'], ['bills', 'bill', 'Bills'], ['accounts', 'bank', 'Accounts'], ['debts', 'flag', 'Debts'], ['settings', 'gear', 'Settings']];
 const head = (title, extra = '') => `<header><h1>${esc(title)}</h1>${extra}<button class="phone" data-a="go:settings" aria-label="Settings">${icon('gear')}</button></header>`;
 const monthBar = () => `<div class="month"><button data-a="month:-1" aria-label="Previous month">${icon('left')}</button><strong>${fmtDate(month, { month: 'long', year: 'numeric' })}</strong><button data-a="month:1" aria-label="Next month">${icon('right')}</button></div>`;
 const meter = (v, of) => `<div class="meter${v > of ? ' over' : ''}"><i style="width:${of > 0 ? Math.max(0, Math.min(100, v / of * 100)) : v > 0 ? 100 : 0}%"></i></div>`;
@@ -183,9 +215,9 @@ function render() {
   const cur = view === 'debt' ? 'debts' : view;
   $('#nav').innerHTML = TABS.map(([v, i, l]) => v === '+'
     ? `<button class="add" data-a="tx" aria-label="Add transaction">${icon(i)}<span>${l}</span></button>`
-    : `<button data-a="go:${v}" class="${v === 'debts' || v === 'settings' ? 'side' : ''}" ${cur === v || (v === 'accounts' && cur === 'debts' && innerWidth < 760) ? 'aria-current="page"' : ''}>${icon(i)}<span>${l}</span></button>`).join('');
+    : `<button data-a="go:${v}" class="${v === 'debts' || v === 'settings' || v === 'bills' ? 'side' : ''}" ${cur === v || (v === 'tx' && cur === 'bills' && innerWidth < 760) || (v === 'accounts' && cur === 'debts' && innerWidth < 760) ? 'aria-current="page"' : ''}>${icon(i)}<span>${l}</span></button>`).join('');
   const f = document.activeElement?.id, sel = f === 'q' ? document.activeElement.selectionStart : 0;
-  main.innerHTML = (mode === 'sample' ? `<div class="banner row"><span>You’re looking at sample data.</span><button class="soft sm" data-a="leave">Use my own</button></div>` : stale ? `<p class="banner" style="padding:12px 14px">Your records are slow to open. If this stays, close the app and open it again.</p>` : '') + (view !== 'settings' && backupDue() ? `<div class="banner row"><span>${S.prefs.backup ? 'It’s been a month since your last backup.' : 'Your records are only on this phone. Save a backup.'}</span><button class="soft sm" data-a="go:settings">Back up</button></div>` : '') + VIEWS[view]();
+  main.innerHTML = (mode === 'sample' ? `<div class="banner row"><span>You’re looking at sample data.</span><button class="soft sm" data-a="leave">Use my own</button></div>` : stale ? `<p class="banner" style="padding:12px 14px">Your records are slow to open. If this stays, close the app and open it again.</p>` : '') + (view !== 'settings' && backupDue() ? `<div class="banner row"><span>${S.prefs.backup ? 'It’s been a month since your last backup.' : 'Your records are only on this phone. Save a backup.'}</span><button class="soft sm" data-a="go:settings">Back up</button></div>` : '') + billNotice() + VIEWS[view]();
   if (f === 'q' && $('#q')) { $('#q').focus(); $('#q').setSelectionRange(sel, sel); }
 }
 
@@ -243,10 +275,26 @@ const VIEWS = {
   },
 
   tx() {
-    return head('Transactions') + monthBar() + `<div class="filters"><input id="q" type="search" placeholder="Search all months" value="${esc(query)}" aria-label="Search all transactions"><select id="fa" aria-label="Account"><option value="">All accounts</option>${S.accts.map(a => `<option value="${esc(a.id)}" ${a.id === acctFilter ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></div>
+    return head('Transactions', `<button data-a="bank" aria-label="Import a bank file">${icon('inbox')}</button>`) + seg('tx') + monthBar() + `<div class="filters"><input id="q" type="search" placeholder="Search all months" value="${esc(query)}" aria-label="Search all transactions"><select id="fa" aria-label="Account"><option value="">All accounts</option>${S.accts.map(a => `<option value="${esc(a.id)}" ${a.id === acctFilter ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></div>
     ${catFilter ? `<div class="banner row"><span>Only ${esc(S.cat[catFilter]?.name)}</span><button class="soft sm" data-a="clearcat">Show all</button></div>` : ''}
     <div id="list">${txList()}</div>
-    ${S.recs.length ? `<section class="card" style="margin-top:14px"><h2>Repeating</h2>${S.recs.map(r => `<div class="item row"><div><div class="t">${esc(r.tpl.payee || 'Transfer')} · ${money(r.tpl.amt)}</div><div class="s">${FREQ[r.freq] || ''}, next ${fmtDate(occurrence(r.anchor, r.freq, r.k), { month: 'short', day: 'numeric' })}</div></div><button class="soft sm" data-a="stop:${esc(r.id)}">Stop</button></div>`).join('')}</section>` : ''}`;
+    ${S.recs.some(r => !isBill(r)) ? `<section class="card" style="margin-top:14px"><h2>Repeating income and transfers</h2>${S.recs.filter(r => !isBill(r)).map(r => `<div class="item row"><div><div class="t">${esc(r.tpl.payee || 'Transfer')} · ${money(r.tpl.amt)}</div><div class="s">${FREQ[r.freq] || ''}, next ${fmtDate(occurrence(r.anchor, r.freq, r.k), { month: 'short', day: 'numeric' })}</div></div><button class="soft sm" data-a="stop:${esc(r.id)}">Stop</button></div>`).join('')}</section>` : ''}
+    <p class="center" style="margin-top:16px"><button class="soft" data-a="bank">Import a bank file</button></p>`;
+  },
+
+  bills() {
+    const all = bills(), L = all.filter(b => billFilter === 'all' || isSub(b.r)), end = iso(new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0)), now = today();
+    const left = sum(L.map(({ r }) => { let k = r.k, n = 0; while (dueOn(r, k) <= end) { n += r.tpl.amt; k++; } return n; }));
+    const ids = new Set(L.map(b => b.r.id)), paid = S.tx.filter(t => ids.has(t.rec) && t.date.startsWith(now.slice(0, 7)) && happened(t));
+    const subs = all.filter(b => isSub(b.r)), live = sum(subs.filter(b => !onTrial(b.r)).map(b => monthly(b.r))), trials = sum(subs.filter(b => onTrial(b.r)).map(b => monthly(b.r)));
+    const row = ({ r, due }) => { const n = daysTo(due); return `<div class="item bill"><button data-a="bill:${esc(r.id)}"><div class="row"><span class="t">${esc(r.tpl.payee || 'No name')}</span><b class="num">${money(r.tpl.amt)}</b></div><div class="s">${onTrial(r) ? `<b class="neg">Free trial ends ${near(due)}</b>` : `<span class="${n < 0 ? 'neg' : ''}">${n < 0 ? 'Was due' : 'Due'} ${near(due)}</span> · ${FREQ[r.freq]}`}</div></button>${isAuto(r) ? '<span class="tag">Automatic</span>' : `<button class="soft sm" data-a="paybill:${esc(r.id)}" aria-label="Mark ${esc(r.tpl.payee)} paid">Mark paid</button>`}</div>`; };
+    const part = (title, f) => { const x = L.filter(f); return x.length ? `<section class="card list"><h2>${title}</h2>${x.map(row).join('')}</section>` : ''; };
+    return head('Bills', `<button data-a="bill" aria-label="Add a bill">${icon('plus')}</button>`) + seg('bills') + (all.length ? `<div class="chips pick" style="margin-bottom:14px"><button data-a="billfilter:all" aria-pressed="${billFilter === 'all'}">All bills</button><button data-a="billfilter:subs" aria-pressed="${billFilter === 'subs'}">Subscriptions</button></div>
+    <section class="card stats" style="margin-bottom:14px">${billFilter === 'all' ? stat('Still due this month', money(left)) + stat('Paid this month', money(sum(paid.map(t => t.amt))), 'pos') + (subs.length ? stat('Subscriptions a month', money(live)) : '') : stat('A month', money(live)) + stat('A year', money(live * 12)) + (trials ? stat('More after trials', money(trials)) : '')}</section>
+    <div class="grid tiles">${part('Overdue', b => b.due < now)}${part('Next 7 days', b => b.due >= now && daysTo(b.due) <= 7)}${part('Later', b => daysTo(b.due) > 7)}${L.length ? '' : '<section class="card empty"><h2>No subscriptions yet</h2><p>Tap a bill and turn on Subscription, or add one.</p></section>'}
+    ${paid.length ? `<section class="card list"><h2>Paid this month</h2>${paid.map(txRow).join('')}</section>` : ''}</div>
+    <p class="center" style="margin-top:16px"><button class="soft" data-a="bill">Add a bill</button> <button class="soft" data-a="cal">Add dates to Calendar</button></p>`
+      : `<section class="card empty"><h2>No bills yet</h2><p>Add rent, utilities and subscriptions to see what’s due and what’s paid.</p><button class="primary" data-a="bill">Add a bill</button></section>`);
   },
 
   accounts() {
@@ -277,15 +325,17 @@ const VIEWS = {
     return `<header><h1>Settings</h1></header><div class="grid tiles"><section class="card"><h2>Currency</h2><select id="cur" aria-label="Currency">${CURRENCIES.map(c => `<option ${c === (S.prefs.cur || 'USD') ? 'selected' : ''}>${c}</option>`).join('')}</select><p class="sm mute" style="margin-top:8px">This changes the symbol only. Amounts aren’t converted.</p></section>
     <section class="card"><h2>Backup</h2><p class="mute sm">${b ? `Last backup ${fmtDate(b, { month: 'long', day: 'numeric', year: 'numeric' })}.` : 'No backup yet.'} Choose Save to Files, then iCloud Drive, so a copy survives if you lose your phone.</p>
     <div class="row wrap" style="justify-content:flex-start;margin-top:12px"><button class="primary" style="flex:none" data-a="backup">Save a backup</button><button class="soft" data-a="csv">Export CSV</button><button class="soft" data-a="restore">Restore a backup</button></div><input id="file" type="file" accept=".json,application/json,text/plain" hidden></section>
+    <section class="card"><h2>Import from your bank</h2><p class="mute sm">Download your transactions from your bank’s website as a CSV, QFX or OFX file, then open it here. The file is read on this phone and isn’t sent anywhere.</p><button class="soft" style="margin-top:12px" data-a="bank">Choose a bank file</button></section>
     <section class="card wide"><h2>Where your records are</h2><p class="mute">Only on this iPhone. The app sends nothing anywhere. Deleting the app from your Home Screen, or erasing your iPhone, deletes them.</p><p class="sm" style="margin-top:8px">${offline ? 'Ready to work without internet.' : 'Not ready to work without internet yet. Open the app once while you’re online.'}</p>${mode === 'live' ? `<button class="danger" style="padding:0;margin-top:8px" data-a="erase" data-sure="Tap again to erase everything">Erase all records</button>` : ''}</section></div>`;
   }
 };
-const seg = v => `<div class="seg phone"><button data-a="go:accounts" aria-pressed="${v === 'accounts'}">Accounts</button><button data-a="go:debts" aria-pressed="${v === 'debts'}">Debts</button></div>`;
+const SEGS = [[['accounts', 'Accounts'], ['debts', 'Debts']], [['tx', 'Transactions'], ['bills', 'Bills']]];
+const seg = v => `<div class="seg phone">${SEGS.find(g => g.some(x => x[0] === v)).map(([k, l]) => `<button data-a="go:${k}" aria-pressed="${k === v}">${l}</button>`).join('')}</div>`;
 
 function txRow(t) {
   const p = parts(t), name = t.type === 'move' ? `${S.acct[t.acc]?.name || 'Account'} to ${S.acct[t.to]?.name || 'account'}` : t.payee || 'No payee';
   const cats = t.type === 'move' ? 'Transfer' : p.length > 1 ? `Split: ${p.map(x => S.cat[x.cat]?.name || 'Uncategorized').join(', ')}` : S.cat[p[0].cat]?.name || 'Uncategorized';
-  return `<button class="item" data-a="tx:${esc(t.id)}"><div class="row"><div><div class="t">${esc(name)}</div><div class="s">${esc([cats, t.type !== 'move' && S.acct[t.acc]?.name, t.rec && 'Repeats', t.cleared && 'Cleared'].filter(Boolean).join(' · '))}</div></div><span class="num ${t.type === 'in' ? 'pos' : ''}" style="font-weight:600">${t.type === 'in' ? '+' : t.type === 'out' ? '−' : ''}${money(t.amt)}</span></div></button>`;
+  return `<button class="item" data-a="tx:${esc(t.id)}"><div class="row"><div><div class="t">${esc(name)}</div><div class="s">${esc([cats, t.type !== 'move' && S.acct[t.acc]?.name, t.rec && (t.type === 'out' ? 'Bill' : 'Repeats'), t.cleared && 'Cleared'].filter(Boolean).join(' · '))}</div></div><span class="num ${t.type === 'in' ? 'pos' : ''}" style="font-weight:600">${t.type === 'in' ? '+' : t.type === 'out' ? '−' : ''}${money(t.amt)}</span></div></button>`;
 }
 function txList() {
   const q = query.trim().toLowerCase();
@@ -350,8 +400,8 @@ const SHEETS = {
     <div class="two"><label class="f"><span class="mute" id="acc-l">Account</span><select id="t-acc" name="acc">${acctOptions(v.acc)}</select></label><label class="f onlymove">To<select id="t-to" name="to">${acctOptions(v.to || open.find(a => a.id !== v.acc)?.id)}</select></label>
     <label class="f nomove">Date<input id="t-date" name="date" type="date" value="${v.date || today()}" required></label></div><label class="f onlymove">Date<input id="t-date2" type="date" value="${v.date || today()}"></label>
     <label class="f">Notes<textarea id="t-note" name="note" rows="2" maxlength="500">${esc(v.note)}</textarea></label>
-    <div class="two"><label class="c"><input type="checkbox" id="t-clr" name="cleared" ${v.cleared ? 'checked' : ''}>Cleared</label><select id="t-freq" name="freq" aria-label="Repeat"><option value="">Doesn’t repeat</option>${Object.entries(FREQ).map(([k, l]) => `<option value="${k}" ${rec?.freq === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
-    ${rec ? '<p class="sm mute">Changes here also apply to future repeats.</p>' : ''}${foot(t ? del('deltx', 'Tap to confirm') : '')}</form>`;
+    <div class="two"><label class="c"><input type="checkbox" id="t-clr" name="cleared" ${v.cleared ? 'checked' : ''}>Cleared</label>${rec?.bill ? `<button type="button" class="soft" data-a="bill:${esc(rec.id)}">Open its bill</button>` : `<select id="t-freq" name="freq" aria-label="Repeat"><option value="">Doesn’t repeat</option>${Object.entries(FREQ).map(([k, l]) => `<option value="${k}" ${rec?.freq === k ? 'selected' : ''}>${l}</option>`).join('')}</select>`}</div>
+    ${rec ? `<p class="sm mute">${rec.bill ? 'Changes here affect only this payment.' : 'Changes here also apply to future repeats.'}</p>` : ''}${foot(t ? del('deltx', 'Tap to confirm') : '')}</form>`;
   },
   cat() {
     const c = S.cat[F.arg] || { kind: F.group === '' ? 'in' : 'out', group: F.group || 'Everyday' };
@@ -359,6 +409,26 @@ const SHEETS = {
     <label class="f">Used for<select id="c-kind" name="kind"><option value="out">Spending</option><option value="in" ${c.kind === 'in' ? 'selected' : ''}>Income</option></select></label>
     <div class="two" id="c-spend" ${c.kind === 'in' ? 'hidden' : ''}>${field('group', 'Group', c.group || 'Everyday', 'list="gl" maxlength="30" autocomplete="off"')}${field('budget', 'Monthly budget', c.budget ? plain(c.budget) : '', 'inputmode="decimal" placeholder="None"')}<datalist id="gl">${options(groups())}</datalist><p class="sm mute" style="grid-column:1/-1">Type a new group name to start a new group.</p></div>
     ${F.arg ? `<button type="button" class="soft" data-a="seecat:${esc(F.arg)}">See transactions</button>` : ''}${foot(F.arg ? del('delcat', 'Tap to confirm') : '')}</form>`;
+  },
+  bill() {
+    const r = S.recs.find(x => x.id === F.arg), t = r?.tpl || {}, open = S.accts.filter(a => !a.closed), sub = r ? isSub(r) : billFilter === 'subs';
+    F.rec = r; F.touched = !!r; F.due = r ? dueOn(r) : '';
+    return `<form class="out"><h2 id="sheet-title">${r ? 'Edit bill' : 'Add a bill'}</h2>
+    ${field('name', 'Name', t.payee, 'required maxlength="80" autocomplete="off" placeholder="Such as Rent or Netflix"')}
+    <div class="two">${field('amt', 'Amount', t.amt ? plain(t.amt) : '', 'inputmode="decimal" required placeholder="0.00" autocomplete="off"')}<label class="f">How often<select id="b-freq" name="freq">${Object.entries(FREQ).map(([k, l]) => `<option value="${k}" ${k === (r?.freq || 'month') ? 'selected' : ''}>${l}</option>`).join('')}</select></label></div>
+    <div class="two"><label class="f"><span class="mute" id="b-due-l">Next due</span><input id="b-due" name="due" type="date" value="${F.due}" required></label><label class="f">Paid from<select id="b-acc" name="acc">${acctOptions(t.acc || open[0]?.id)}</select></label></div>
+    <label class="f">Category<select id="b-cat" name="cat">${catOptions('out', r ? t.cat : sub && S.cat.subs ? 'subs' : '')}</select></label>
+    <label class="c"><input type="checkbox" id="b-sub" name="sub" ${sub ? 'checked' : ''}>This is a subscription</label>
+    <label class="c" id="b-trial-l"><input type="checkbox" id="b-trial" name="trial" ${r && onTrial(r) ? 'checked' : ''}>I’m on a free trial</label>
+    <label class="c"><input type="checkbox" id="b-auto" name="auto" ${r && isAuto(r) ? 'checked' : ''}>Log it for me on the due date</label><p class="sm mute" style="margin-top:-8px">Use this for autopay with a steady amount. Otherwise you mark it paid yourself.</p>
+    ${r ? `<div class="two"><button type="button" class="soft" data-a="cal:${esc(r.id)}">Add to Calendar</button><button type="button" class="soft" data-a="skip:${esc(r.id)}">Skip this one</button></div>` : ''}${foot(r ? del('stopbill', 'Tap to confirm', 'Remove') : '')}</form>`;
+  },
+  paybill() {
+    const r = F.rec = S.recs.find(x => x.id === F.arg), due = F.due = dueOn(r), had = S.tx.filter(t => t.type === 'out' && !t.rec && !t.debt === !r.tpl.debt && Math.abs(daysTo(t.date, due)) <= 10 && (alike(t.payee, r.tpl.payee) || t.amt === r.tpl.amt)).sort((a, b) => Math.abs(daysTo(a.date, due)) - Math.abs(daysTo(b.date, due)))[0];
+    return `<form class="out"><h2 id="sheet-title">Pay ${esc(r.tpl.payee)}</h2><p class="mute sm">Due ${fmtDate(due, { weekday: 'long', month: 'long', day: 'numeric' })}. Saving adds it to Transactions.</p>
+    ${had ? `<div class="banner row" style="margin:0"><span>Already logged? ${esc(had.payee || 'No payee')}, ${money(had.amt)}, ${fmtDate(had.date, { month: 'short', day: 'numeric' })}</span><button type="button" class="soft sm" data-a="uselogged:${esc(had.id)}">Use that</button></div>` : ''}
+    <input id="p-amt" name="amt" class="amount" inputmode="decimal" autocomplete="off" aria-label="Amount paid" value="${plain(r.tpl.amt)}">
+    <div class="two"><label class="f">Paid on<input id="p-date" name="date" type="date" value="${today()}" required></label><label class="f">Paid from<select id="p-acc" name="acc">${acctOptions(r.tpl.acc)}</select></label></div>${foot('', 'Mark paid')}</form>`;
   },
   groupedit() {
     return `<form><h2 id="sheet-title">Rename group</h2>${field('name', 'Name', F.arg, 'required maxlength="30"')}<p class="sm mute">To move one category to another group, tap that category.</p>${foot()}</form>`;
@@ -395,6 +465,10 @@ function syncTx() {
   const left = c?.budget && type === 'out' ? c.budget - (spentByCat(m)[c.id] || 0) : null;
   $('#left').textContent = left === null ? '' : `${money(Math.abs(left))} ${left < 0 ? 'over' : 'left'}`; $('#left').className = left < 0 ? 'neg' : 'pos';
 }
+function syncBill(changed) {
+  const sub = $('#b-sub').checked; $('#b-trial-l').hidden = !sub; $('#b-due-l').textContent = sub && $('#b-trial').checked ? 'Trial ends' : 'Next due';
+  if (changed === 'b-sub' && !F.touched && S.cat.subs) $('#b-cat').value = sub ? 'subs' : '';
+}
 function fillFromPayee(name) {
   if (F.touched) return;
   const t = S.tx.find(x => x.payee?.toLowerCase() === name.trim().toLowerCase() && x.type === F.type && !x.debt);
@@ -419,18 +493,31 @@ const SAVE = {
       cat = dup ? dup.id : F.id + 'c'; if (!dup) made = { [cat]: { name, kind, group: kind === 'in' ? '' : v.newgroup, budget: 0, debt: false, o: Date.now() } };
     }
     const old = F.old, base = { type, amt, payee: move ? '' : v.payee.trim(), cat: move ? '' : splits.length ? splits[0].cat : cat, splits, acc: v.acc, to: move ? v.to : '', note: v.note.trim(), debt: move ? null : F.debt };
-    const patch = {}, rec = S.recs.find(r => r.id === old?.rec); let recId = rec && v.freq ? rec.id : null;
+    const patch = {}, rec = S.recs.find(r => r.id === old?.rec); let recId = rec && (v.freq || rec.bill) ? rec.id : null;
+    if (v.freq && !rec && type === 'out' && base.payee && bills().some(b => b.r.tpl.payee.trim().toLowerCase() === base.payee.toLowerCase())) throw `${base.payee} is already in Bills, so choose “Doesn’t repeat” here.`;
     if (v.freq) {
       recId ??= F.id + 'r';
       const same = rec && rec.freq === v.freq && old.date === date;
       patch.setup = { recs: { [recId]: { freq: v.freq, tpl: base, anchor: same ? rec.anchor : date, k: same ? rec.k : nextK(date, v.freq) } } };
-    } else if (rec) patch.setup = { recs: { [rec.id]: null } };
+    } else if (rec && !rec.bill) patch.setup = { recs: { [rec.id]: null } };
     if (made) patch.setup = { ...patch.setup, cats: made };
     const stay = F.dated || date !== F.opened; // an untouched date means the day it is saved, even if the sheet stayed open past midnight
     const when = stay ? date : today();
-    patch[monthDoc(when)] = { tx: { [F.id]: { ...base, date: when, cleared: !!v.cleared, rec: recId, at: old?.at || Date.now() } } };
+    patch[monthDoc(when)] = { tx: { [F.id]: { ...base, date: when, cleared: !!v.cleared, rec: recId, at: old?.at || Date.now(), ...Object.fromEntries(['due', 'imp', 'imp2', 'bank', 'legs'].filter(k => old?.[k]).map(k => [k, old[k]])) } } };
     if (old && monthDoc(old.date) !== monthDoc(when)) patch[monthDoc(old.date)] = { tx: { [F.id]: null } };
     return patch;
+  },
+  bill(v) {
+    const r = F.rec, amt = parseAmount(v.amt), name = v.name.trim(), sub = !!v.sub, auto = !!v.auto; if (!amt || amt < 0) throw 'Enter an amount.'; if (!v.acc) throw 'Add an account first, on the Accounts page.';
+    if (bills().some(b => b.r.id !== r?.id && b.r.tpl.payee.trim().toLowerCase() === name.toLowerCase())) throw `${name} is already in Bills.`;
+    const same = r && r.freq === v.freq && F.due === v.due, t = r?.tpl, keep = t && t.amt === amt && t.cat === v.cat;
+    if (auto && v.due < today()) throw 'To log it for you, the next due date has to be today or later.';
+    return { setup: { recs: { [F.id]: { freq: v.freq, anchor: same ? r.anchor : v.due, k: same ? r.k : 0, bill: { sub, auto, trial: sub && v.trial ? v.due : null },
+      tpl: { type: 'out', amt, payee: name, cat: v.cat, splits: keep ? t.splits || [] : [], acc: v.acc, to: '', note: t?.note || '', debt: t?.debt || null } } } } };
+  },
+  paybill(v) {
+    const r = F.rec, amt = parseAmount(v.amt); if (!amt || amt < 0) throw 'Enter an amount.'; if (!v.date) throw 'Choose a date.';
+    return { [monthDoc(v.date)]: { tx: { [payId(r, F.due)]: { ...r.tpl, amt, splits: amt === r.tpl.amt ? r.tpl.splits || [] : [], acc: v.acc, date: v.date, rec: r.id, due: F.due, cleared: false, at: Date.now() } } }, setup: { recs: { [r.id]: { k: r.k + 1 } } } };
   },
   cat(v) {
     const dup = sameCat(v.name, v.kind, F.id); if (dup) throw `You already have a category called ${dup.name}.`;
@@ -459,8 +546,18 @@ function toast(text, undo) {
 }
 const remove = async (patch, text) => { try { const u = await write(patch); sheet.close(); toast(text, () => write(u)); } catch (e) { const p = sheet.open && sheet.querySelector('.err'); if (p) p.textContent = why(e); else toast(why(e)); } };
 
+/* Calendar file: one repeating all-day event per bill, with an alert at 9 the morning before. */
+function calendar(list) {
+  const t = s => String(s).replace(/[\\;,]/g, '\\$&').replace(/\r?\n/g, '\\n'), c = d => d.replace(/-/g, ''), next = d => { const x = day(d); x.setDate(x.getDate() + 1); return iso(x); };
+  const rule = r => { if (!STEP[r.freq]) return `FREQ=WEEKLY;INTERVAL=${r.freq === 'week' ? 1 : 2}`; const n = Number(r.anchor.slice(8)); return `FREQ=MONTHLY;INTERVAL=${STEP[r.freq]};BYMONTHDAY=${n < 29 ? n : [28, 29, 30, 31].filter(x => x <= n).join(',') + ';BYSETPOS=-1'}`; };
+  const stamp = new Date().toISOString().replace(/[-:]|\.\d+/g, '');
+  const event = (id, on, rr, title, alert) => ['BEGIN:VEVENT', `UID:${id}@my-spending`, `DTSTAMP:${stamp}`, `DTSTART;VALUE=DATE:${c(on)}`, `DTEND;VALUE=DATE:${c(next(on))}`, ...(rr ? [`RRULE:${rr}`] : []), `SUMMARY:${t(title)}`, 'TRANSP:TRANSPARENT', 'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${t(alert)}`, 'TRIGGER:-PT15H', 'END:VALARM', 'END:VEVENT'];
+  const fold = l => { const out = []; let cur = '', size = 0; for (const ch of l) { const n = new TextEncoder().encode(ch).length; if (size + n > 73) { out.push(cur); cur = ' '; size = 1; } cur += ch; size += n; } return out.concat(cur).join('\r\n'); };
+  return ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//My spending//EN', 'CALSCALE:GREGORIAN', ...list.flatMap(({ r, due }) => onTrial(r) ? [...event(`${r.id}-trial`, due, '', `${r.tpl.payee} free trial ends`, `${r.tpl.payee} trial ends tomorrow, then ${money(r.tpl.amt)}`), ...event(r.id, dueOn(r, r.k + 1), rule(r), `${r.tpl.payee} due, ${money(r.tpl.amt)}`, `${r.tpl.payee} is due tomorrow`)]
+    : event(r.id, due, rule(r), `${r.tpl.payee} due, ${money(r.tpl.amt)}`, `${r.tpl.payee} is due tomorrow`)), 'END:VCALENDAR', ''].map(fold).join('\r\n');
+}
 async function saveFile(filename, data) {
-  const file = new File([data], filename, { type: filename.endsWith('.csv') ? 'text/csv' : 'application/json' });
+  const file = new File([data], filename, { type: filename.endsWith('.csv') ? 'text/csv' : filename.endsWith('.ics') ? 'text/calendar' : 'application/json' });
   if (navigator.canShare?.({ files: [file] })) {
     try { await navigator.share({ files: [file] }); return true; } catch (e) { if (e?.name === 'AbortError') return false; }
   }
@@ -471,7 +568,7 @@ function readBackup(text) {
   const b = JSON.parse(text); if (b?.app !== 'my-spending' || !b.ledger?.setup) throw 0;
   const out = {}, id = /^[\w-]{1,60}$/, d8 = /^\d{4}-\d{2}-\d{2}$/;
   for (const [k, doc] of Object.entries(b.ledger)) {
-    if (k === 'setup') { out.setup = { prefs: doc.prefs || {} }; for (const n of KINDS) out.setup[n] = Object.fromEntries(Object.entries(doc[n] || {}).filter(([i, v]) => id.test(i) && (v === null || typeof v === 'object'))); for (const r of Object.values(out.setup.recs)) if (r && (!d8.test(r.anchor) || !FREQ[r.freq] || !(r.k >= 1) || !r.tpl)) throw 0; }
+    if (k === 'setup') { out.setup = { prefs: doc.prefs || {} }; for (const n of KINDS) out.setup[n] = Object.fromEntries(Object.entries(doc[n] || {}).filter(([i, v]) => id.test(i) && (v === null || typeof v === 'object'))); for (const r of Object.values(out.setup.recs)) if (r && (!d8.test(r.anchor) || !FREQ[r.freq] || !(r.k >= 0) || !r.tpl)) throw 0; }
     else if (/^m-\d{4}-\d{2}$/.test(k)) { const tx = Object.entries(doc.tx || {}); if (tx.some(([i, v]) => !id.test(i) || (v && (!d8.test(v.date) || !Number.isInteger(v.amt) || !['out', 'in', 'move'].includes(v.type))))) throw 0; out[k] = { tx: Object.fromEntries(tx) }; }
     else throw 0;
   }
@@ -480,6 +577,128 @@ function readBackup(text) {
 function csv() {
   const q = s => { s = String(s ?? ''); if (/^[=+\-@\t]/.test(s)) s = "'" + s; return `"${s.replace(/"/g, '""')}"`; };
   return '\ufeffDate,Type,Payee,Category,Amount,Account,To account,Cleared,Notes\r\n' + S.tx.flatMap(t => parts(t).map(p => [q(t.date), q({ out: 'Expense', in: 'Income', move: 'Transfer' }[t.type]), q(t.payee), q(t.type === 'move' ? '' : S.cat[p.cat]?.name || 'Uncategorized'), (t.type === 'out' ? '-' : '') + plain(p.amt), q(S.acct[t.acc]?.name), q(S.acct[t.to]?.name), t.cleared ? 'Yes' : 'No', q(t.note)].join(','))).join('\r\n');
+}
+
+/* ---------- bank import ---------- */
+const hash = s => { let a = 0xdeadbeef, b = 0x41c6ce57; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); } a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909); b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909); return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36); };
+const signed = (t, acc) => t.type === 'move' ? (t.to === acc ? t.amt : 0) - (t.acc === acc ? t.amt : 0) : t.acc !== acc ? 0 : t.type === 'in' ? t.amt : -t.amt;
+const bankKey = s => String(s || '').toLowerCase().replace(/[^a-z]+/g, ' ').trim();
+/* "POS PURCHASE SQ *MORNING BEAN #0412 SEATTLE" reads better as "Morning Bean Seattle". */
+function tidy(s) {
+  const t = s.replace(/^(pos|debit card|visa|checkcard|recurring|ach|online|point of sale|card|contactless|interac)\b.{0,12}?\b(purchase|payment|debit|withdrawal|authorized on)\b( authorized on)?[ :-]*/i, '').replace(/\b(sq|tst|sp|py|pp|paypal) ?\*/gi, '').replace(/\b\d{1,2}\/\d{1,2}(\/\d{2,4})?\b/g, '').replace(/#? ?\b[x*\d-]{4,}\b/gi, '').replace(/#\s?\d+/g, '').replace(/\s{2,}/g, ' ').replace(/^[\s*\-:,]+|[\s*\-:,]+$/g, '') || s.trim() || 'Bank transaction';
+  return (/[a-z]/.test(t) ? t : t.toLowerCase().replace(/(^|[\s\-&/.])([a-z\u00e0-\u024f])/g, (_, a, b) => a + b.toUpperCase()).replace(/\.Com\b/g, '.com')).slice(0, 80);
+}
+const HINTS = [['groceries', /grocer|supermarket|safeway|kroger|aldi|trader joe|whole ?foods|publix|wegmans|costco|loblaw|sobeys|food lion|h-?e-?b\b|instacart/i], ['dining', /restaurant|cafe|coffee|starbucks|mcdonald|chipotle|pizza|doordash|uber ?eats|grubhub|dunkin|taco|burger|chick-?fil/i], ['transport', /\buber\b|\blyft\b|shell|chevron|exxon|\bbp\b|fuel|gas station|parking|transit|sunoco|speedway/i], ['subs', /netflix|spotify|hulu|disney ?plus|apple\.com\/bill|youtube|audible|patreon|prime video/i], ['health', /pharmacy|\bcvs\b|walgreens|dental|medical|clinic/i], ['phone', /verizon|t-?mobile|comcast|xfinity|at&t|spectrum/i], ['utilities', /electric|\bpower\b|water|energy|utilit/i], ['insurance', /insurance|geico|progressive|state farm|allstate/i], ['pay', /payroll|direct dep|salary/i]];
+const MOVING = /transfer|xfer|payment|pmt|autopay|thank you|epay/i;
+
+function suggest(row) {
+  const type = row.amt < 0 ? 'out' : 'in', key = bankKey(row.desc), name = tidy(row.desc);
+  const past = S.tx.find(t => t.bank && bankKey(t.bank) === key && signed(t, F.acc) * row.amt > 0) || S.tx.find(t => t.type === type && !t.debt && t.payee && (t.payee.toLowerCase() === name.toLowerCase() || alike(t.payee, row.desc) === 2));
+  if (past?.type === 'move') { const other = past.acc === F.acc ? past.to : past.acc; if (S.acct[other]) return { cat: 'to:' + other, payee: name }; }
+  if (past) return { cat: S.cat[past.cat] ? past.cat : '', payee: past.bank && bankKey(past.bank) === key || alike(past.payee, row.desc) === 2 ? past.payee : name };
+  const other = MOVING.test(row.desc) && S.accts.find(a => a.id !== F.acc && !a.closed && (a.kind === 'Credit card' || /transfer|xfer/i.test(row.desc)) && alike(a.name, row.desc) === 2); if (other) return { cat: 'to:' + other.id, payee: name };
+  const hint = HINTS.find(([id, re]) => S.cat[id] && (S.cat[id].kind === 'in') === (type === 'in') && re.test(row.desc));
+  return { cat: hint ? hint[0] : '', payee: name };
+}
+/* Decide what each bank row is: new, already here, a bill being paid, or the other half of a transfer. */
+function planBank() {
+  const acc = F.acc, seen = {}, gone = new Set(), have = new Map(), used = new Set(), rows = F.rows;
+  for (const [d, doc] of Object.entries(raw)) if (d !== 'setup') for (const [id, t] of Object.entries(doc.tx || {})) if (!t) gone.add(id);
+  for (const t of S.tx) { have.set(t.id, t); if (t.imp) have.set(t.imp, t); if (t.imp2) have.set(t.imp2, t); }
+  for (const x of rows) {
+    const base = `${acc}|${x.fit ? 'f' + x.fit : 'c'}|${x.date}|${Math.abs(x.amt)}|${bankKey(x.desc)}`; seen[base] = (seen[base] || 0) + 1;
+    x.id = 'i-' + hash(base + '|' + seen[base]); x.t = x.bill = null; x.as = null; Object.assign(x, suggest(x));
+    const t = have.get(x.id); x.kind = t ? 'done' : 'new'; if (t) used.add(t.id); x.gone = !t && gone.has(x.id); x.on = !x.gone;
+  }
+  const pairs = (test, kind) => {
+    const all = []; for (const x of rows) if (x.kind === 'new' && !x.gone) for (const t of S.tx) if (!used.has(t.id)) { const n = Math.abs(daysTo(t.date, x.date)); if (n <= 5) { const like = alike(t.payee, x.desc); if (test(x, t, n, like)) all.push({ x, t, n: n - (like ? 10 : 0) }); } }
+    all.sort((a, b) => a.n - b.n); for (const { x, t } of all) if (x.kind === 'new' && !used.has(t.id)) { x.kind = kind; x.t = t; used.add(t.id); }
+  };
+  const fromBank = t => t.imp || t.id.startsWith('i-');
+  pairs((x, t, n, like) => signed(t, acc) === x.amt && (!fromBank(t) || (n === 0 && (like || bankKey(t.bank) === bankKey(x.desc))) || (t.type === 'move' && !t.legs?.includes(acc))), 'same');
+  pairs((x, t, n, like) => like === 2 && t.rec && !t.cleared && !t.splits?.length && t.type !== 'move' && signed(t, acc) * x.amt > 0 && ratio(t.amt, x.amt), 'fix');
+  const last = rows.reduce((a, x) => x.date > a ? x.date : a, '');
+  for (const { r } of bills()) for (let k = r.k; k < r.k + 60; k++) {
+    const due = dueOn(r, k); if (daysTo(due, last) > 5) break;
+    const room = r.freq === 'week' ? 3 : 5, x = rows.filter(x => x.kind === 'new' && !x.gone && x.amt < 0 && Math.abs(daysTo(x.date, due)) <= room && (alike(r.tpl.payee, x.desc) === 2 ? ratio(r.tpl.amt, x.amt) : -x.amt === r.tpl.amt && (alike(r.tpl.payee, x.desc) || r.tpl.amt >= 5000))).sort((a, b) => Math.abs(daysTo(a.date, due)) - Math.abs(daysTo(b.date, due)))[0];
+    if (!x) break; x.kind = 'bill'; x.bill = { r, k, due };
+  }
+  pairs((x, t, n) => t.type !== 'move' && t.acc !== acc && !t.debt && !t.rec && !t.splits?.length && signed(t, t.acc) === -x.amt && MOVING.test(x.desc) && MOVING.test(t.bank || t.payee), 'half');
+}
+const ratio = (a, b) => { const q = Math.abs(b) / (a || 1); return q >= .5 && q <= 2; };
+const takeRow = x => x.as === 'skip' ? null : x.as === 'new' ? 'new' : x.kind;
+
+function bankPatch(v) {
+  const patch = {}, recs = {}, put = (t, id, rec) => ((patch[monthDoc(t)] ??= { tx: {} }).tx)[id] = { ...(patch[monthDoc(t)].tx[id] || {}), ...rec }, n = { new: 0, same: 0, bill: 0, fix: 0, half: 0 };
+  let at = Date.now();
+  for (const x of F.rows) {
+    const as = takeRow(x), amt = Math.abs(x.amt), mark = x.t?.imp ? { imp2: x.id } : { imp: x.id, ...(x.t?.bank ? {} : { bank: x.desc }) }; at++;
+    if (!as || as === 'done' || (as === 'new' && x.kind === 'new' && !x.on)) continue; n[as]++;
+    if (as === 'same') put(x.t.date, x.t.id, { cleared: true, ...mark, ...(x.t.type === 'move' ? { legs: [...(x.t.legs || []), F.acc] } : {}) });
+    else if (as === 'fix') put(x.t.date, x.t.id, { amt, cleared: true, ...mark });
+    else if (as === 'half') put(x.t.date, x.t.id, { type: 'move', acc: x.amt < 0 ? F.acc : x.t.acc, to: x.amt < 0 ? x.t.acc : F.acc, payee: '', cat: '', legs: [x.t.acc, F.acc], ...mark });
+    else if (as === 'bill') { const { r, k, due } = x.bill, id = payId(r, due); put(x.date, S.tx.some(t => t.id === id) ? x.id : id, { ...r.tpl, amt, splits: amt === r.tpl.amt ? r.tpl.splits || [] : [], acc: F.acc, date: x.date, rec: r.id, due, cleared: true, at, ...mark }); recs[r.id] = { k: k + 1 }; }
+    else { const to = x.cat.startsWith('to:') && x.cat.slice(3); put(x.date, x.id, { type: to ? 'move' : x.amt < 0 ? 'out' : 'in', amt, payee: to ? '' : x.payee, cat: to ? '' : x.cat, splits: [], acc: to && x.amt > 0 ? to : F.acc, to: to ? (x.amt > 0 ? F.acc : to) : '', note: '', debt: null, date: x.date, cleared: true, rec: null, at, bank: x.desc, ...(to ? { legs: [F.acc] } : {}) }); }
+  }
+  /* What the account comes to afterwards, so the person can correct it to what the bank shows. */
+  const after = new Map(S.tx.map(t => [t.id, t])); for (const d in patch) for (const id in patch[d].tx) after.set(id, { ...(after.get(id) || {}), ...patch[d].tx[id] });
+  const a = S.acct[F.acc], total = (a.open || 0) + sum([...after.values()].filter(happened).map(t => signed(t, F.acc))), setup = {};
+  if (Object.keys(recs).length) setup.recs = recs;
+  if (v?.bal) { let b = parseAmount(v.bal); if (b === null) throw 'Enter the bank balance as a number, or leave it blank.'; if (v.neg) b = -Math.abs(b); if (b !== total) setup.accts = { [F.acc]: { open: (a.open || 0) + b - total } }; }
+  if (Object.keys(setup).length) patch.setup = setup;
+  return { patch, n, total };
+}
+
+SHEETS.bank = () => {
+  const open = S.accts.filter(a => !a.closed); F.acc ||= open[0]?.id;
+  return `<form class="out" novalidate><h2 id="sheet-title">Import a bank file</h2><label class="f">Which account is it from?<select id="i-acc" name="acc">${acctOptions(F.acc)}</select></label>
+  <button type="button" class="soft" id="i-pick" data-a="pickbank">Choose the file</button><input id="i-file" type="file" hidden>
+  <p class="sm mute" id="i-help">Download it from your bank’s website first, as CSV, QFX or OFX, and save it to Files. You check everything before it’s added.</p><div id="i-body" class="grid"></div>${foot('', 'Import')}</form>`;
+};
+
+function loadBank(opt) {
+  const f = bankFile.read(F.buf, { us: /US$/.test(navigator.language) || (S.prefs.cur || 'USD') === 'USD', ...opt }); F.file = f; F.opt = opt || {};
+  F.rows = f.rows.sort((a, b) => a.date < b.date ? 1 : a.date > b.date ? -1 : 0);
+  const pos = F.rows.filter(x => x.amt > 0).length, neg = F.rows.length - pos;
+  F.flip = f.kind === 'csv' && f.map.amt >= 0 && (S.acct[F.acc]?.kind === 'Credit card' ? pos > neg : S.acct[F.acc]?.kind !== 'Savings' && !neg && pos > 3); if (F.flip) F.rows.forEach(x => x.amt = -x.amt);
+  planBank();
+}
+function showBank() {
+  const f = F.file, R = F.rows, by = k => R.filter(x => x.kind === k), d = s => fmtDate(s, { month: 'short', day: 'numeric' }), cash = x => `<span class="num ${x.amt > 0 ? 'pos' : ''}">${x.amt > 0 ? '+' : '−'}${money(Math.abs(x.amt))}</span>`;
+  $('#i-pick').textContent = 'Choose a different file'; $('#i-help').hidden = true;
+  const opts = x => { const v = x.cat.startsWith('to:') ? '' : x.cat; let h = catOptions(x.amt < 0 ? 'out' : 'in', v); const o = S.accts.filter(a => a.id !== F.acc && !a.closed); if (o.length) h += `<optgroup label="Transfer">${o.map(a => `<option value="to:${esc(a.id)}" ${x.cat === 'to:' + a.id ? 'selected' : ''}>${x.amt < 0 ? 'To' : 'From'} ${esc(a.name)}</option>`).join('')}</optgroup>`; return h; };
+  const says = x => x.kind === 'same' ? `Matches ${x.t.type === 'move' ? 'your transfer' : `“${x.t.payee || 'No payee'}”`} on ${d(x.t.date)}` : x.kind === 'fix' ? `Updates “${x.t.payee}” from ${money(x.t.amt)}` : x.kind === 'bill' ? `Pays your ${x.bill.r.tpl.payee} bill due ${d(x.bill.due)}` : `Other half of a transfer with ${S.acct[x.t.acc]?.name || 'another account'}`;
+  const fresh = by('new'), matched = R.filter(x => ['same', 'fix', 'bill', 'half'].includes(x.kind)), done = by('done').length, out = R.filter(x => x.amt < 0).length;
+  const fix = f.kind !== 'csv' ? '' : `<details ${f.ok ? '' : 'open'}><summary>${f.ok ? 'Something look wrong?' : 'Choose the columns'}</summary><div class="grid">${f.ok ? '' : '<p class="sm mute">I couldn’t tell which columns hold the date, description and amount. Choose them here.</p>'}<div class="two">${[['date', 'Date'], ['desc', 'Description'], ['amt', 'Amount'], ['out', 'Or money out'], ['in', 'and money in']].map(([k, l]) => `<label class="f">${l}<select data-map="${k}"><option value="-1">None</option>${f.heads.map((h, i) => `<option value="${i}" ${f.map[k] === i ? 'selected' : ''}>${esc((h || `Column ${i + 1}`) + (f.first[i] ? ': ' + f.first[i] : '')).slice(0, 90)}</option>`).join('')}</select></label>`).join('')}<label class="f">Date order<select data-map="dmy"><option value="">Month first</option><option value="1" ${f.dmy ? 'selected' : ''}>Day first</option></select></label></div>${f.map.amt >= 0 && R.length ? '<button type="button" class="soft" data-a="flip">Swap money in and money out</button>' : ''}</div></details>`;
+  if (!R.length) { $('#i-body').innerHTML = `<p class="neg">${f.ok === false && f.kind === 'csv' ? 'No transactions could be read yet.' : 'There are no transactions in that file.'}</p>${fix}`; return; }
+  const range = `${d(R[R.length - 1].date)} to ${d(R[0].date)}`, blank = fresh.filter(x => x.on && !x.cat).length;
+  $('#i-body').innerHTML = `<p><b>${R.length} transactions, ${range}.</b> ${out} out, ${R.length - out} in.${done ? ` ${done} imported before, so ${done === 1 ? 'it’s' : 'they’re'} left out.` : ''}${f.skipped ? ` ${f.skipped} ${f.skipped === 1 ? 'line' : 'lines'} couldn’t be read.` : ''}${f.pending ? ` ${f.pending} still pending, left out until they clear.` : ''}${f.unsure ? ` Check the dates, because this file doesn’t show whether the month or day comes first.` : ''}</p>${fix}
+  ${matched.length ? `<section><h3>Already in your app or a bill (${matched.length})</h3>${matched.map(x => `<div class="irow"><div><div class="row"><span class="t">${esc(tidy(x.desc))}</span>${cash(x)}</div><div class="s">${d(x.date)} · ${esc(says(x))}</div><select data-as="${R.indexOf(x)}" aria-label="What to do with this one"><option value="">Yes, that’s right</option><option value="new" ${x.as === 'new' ? 'selected' : ''}>No, add it as new</option><option value="skip" ${x.as === 'skip' ? 'selected' : ''}>Leave it out</option></select></div></div>`).join('')}</section>` : ''}
+  ${fresh.length ? `<section><h3>New (${fresh.length})</h3>${blank ? `<p class="sm mute">${blank} ${blank === 1 ? 'has' : 'have'} no category yet. Set them here or later.</p>` : ''}${fresh.map(x => { const i = R.indexOf(x); return `<div class="irow"><input type="checkbox" data-on="${i}" aria-label="Include ${esc(x.payee)}" ${x.on ? 'checked' : ''}><div><div class="row"><span class="t">${esc(x.payee)}</span>${cash(x)}</div><div class="s">${d(x.date)}${x.gone ? ' · You deleted this before' : ''}</div><select data-cat="${i}" aria-label="Category for ${esc(x.payee)}">${opts(x)}</select></div></div>`; }).join('')}</section>` : ''}
+  <section class="grid"><p id="i-total"></p><label class="f">${S.acct[F.acc].kind === 'Credit card' ? 'What your bank says you owe now' : 'What your bank says the balance is now'}<input id="i-bal" name="bal" inputmode="decimal" placeholder="Optional" autocomplete="off"></label><label class="c"><input type="checkbox" name="neg" ${S.acct[F.acc].kind === 'Credit card' ? 'checked' : ''}>This is money I owe</label></section>`;
+  bankTotal();
+}
+function bankTotal() { const { total } = bankPatch(); $('#i-total').innerHTML = `${esc(S.acct[F.acc].name)} goes from ${money(balance(S.acct[F.acc]))} to <b class="num">${money(total)}</b>. If your bank shows something else, enter it below and the app will match it.`; }
+async function bankChange(el) {
+  const err = sheet.querySelector('.err'), again = opt => { try { loadBank(opt); err.textContent = ''; showBank(); } catch (e) { F.rows = null; $('#i-body').innerHTML = ''; err.textContent = typeof e === 'string' ? e : 'That file couldn’t be read. Try a CSV, QFX or OFX download.'; if (typeof e !== 'string') console.error(e); } };
+  if (el.id === 'i-file' && el.files[0]) { const file = el.files[0]; if (file.size > 5e6) { err.textContent = 'That file is too big to be a month of transactions.'; return; } F.buf = await file.arrayBuffer(); el.value = ''; again(); }
+  else if (el.id === 'i-acc') { F.acc = el.value; if (F.rows) again(F.opt); }
+  else if (el.dataset.map) { const map = { ...F.file.map }, k = el.dataset.map; let dmy = F.file.dmy; if (k === 'dmy') dmy = !!el.value; else { map[k] = Number(el.value); if (k === 'amt' && map.amt >= 0) map.out = map.in = -1; if ((k === 'out' || k === 'in') && map[k] >= 0) map.amt = -1; } again({ map, dmy }); const box = sheet.querySelector('details'); if (box) box.open = true; }
+  else if (el.dataset.on) { F.rows[el.dataset.on].on = el.checked; bankTotal(); }
+  else if (el.dataset.as) { F.rows[el.dataset.as].as = el.value; bankTotal(); }
+  else if (el.dataset.cat) {
+    const x = F.rows[el.dataset.cat], was = x.cat; x.cat = el.value;
+    F.rows.forEach((y, i) => { if (y !== x && y.kind === 'new' && y.payee === x.payee && y.cat === was && y.amt * x.amt > 0) { y.cat = x.cat; const s = sheet.querySelector(`[data-cat="${i}"]`); if (s) s.value = x.cat; } });
+    bankTotal();
+  }
+}
+async function importBank(v) {
+  if (!F.rows?.length) throw 'Choose a file first.';
+  const { patch, n } = bankPatch(v); if (!Object.keys(patch).length) throw 'There’s nothing new to add.';
+  const { setup, ...months } = patch, before = raw; await write({ ...months, ...(setup ? { setup } : {}) });   // setup goes last, so a retry after a failure repeats safely
+  F.before = before; const some = (k, one, many) => n[k] ? `<li>${n[k]} ${n[k] === 1 ? one : many}</li>` : '';
+  const last = F.rows[0].date.slice(0, 7); month = last; render();
+  sheet.innerHTML = `<form class="out"><h2 id="sheet-title">Import finished</h2><ul class="sum">${some('new', 'transaction added', 'transactions added')}${some('same', 'matched one you’d logged', 'matched ones you’d logged')}${some('bill', 'bill marked paid', 'bills marked paid')}${some('fix', 'amount updated to the bank’s', 'amounts updated to the bank’s')}${some('half', 'transfer joined up', 'transfers joined up')}</ul><p class="mute sm">You can undo the whole import until you close this.</p><p class="err" role="alert"></p><div class="foot"><button type="button" class="danger" data-a="undobank" data-sure="Tap to confirm">Undo import</button><button class="primary">Done</button></div></form>`; sheet.scrollTop = 0;
 }
 
 /* ---------- actions ---------- */
@@ -493,7 +712,17 @@ const ACT = {
   split() { const el = $('#splits'), first = !el.children.length; if (first) el.insertAdjacentHTML('beforeend', splitRow({ cat: S.cat[$('#t-cat').value] ? $('#t-cat').value : '' })); el.insertAdjacentHTML('beforeend', splitRow()); syncTx(); },
   unsplit(_, b) { b.closest('.split').remove(); const r = sheet.querySelectorAll('.split'); if (r.length === 1) { $('#t-cat').value = r[0].querySelector('select').value; r[0].remove(); } syncTx(); },
   payee(_, b) { $('#t-payee').value = b.dataset.v; fillFromPayee(b.dataset.v); syncTx(); },
-  deltx() { const t = F.old; remove({ [monthDoc(t.date)]: { tx: { [t.id]: null } } }, S.recs.some(r => r.id === t.rec) ? 'Deleted. Future repeats continue.' : 'Transaction deleted'); },
+  deltx() {
+    const t = F.old, r = S.recs.find(x => x.id === t.rec), back = r && isBill(r) && !isAuto(r) && t.due && r.k > 0 && dueOn(r, r.k - 1) === t.due;   // the bill is due again
+    remove({ [monthDoc(t.date)]: { tx: { [t.id]: null } }, ...(back ? { setup: { recs: { [r.id]: { k: r.k - 1 } } } } : {}) }, back ? 'Deleted. The bill is due again.' : r ? 'Deleted. Future repeats continue.' : 'Transaction deleted');
+  },
+  bill(id) { open('bill', id); syncBill(); }, billfilter(v) { billFilter = v; render(); }, paybill(id) { open('paybill', id); },
+  skip(id) { const r = S.recs.find(x => x.id === id); remove({ setup: { recs: { [id]: { k: r.k + 1 } } } }, `Skipped. Next due ${fmtDate(dueOn(r, r.k + 1), { month: 'short', day: 'numeric' })}.`); },
+  stopbill() { remove({ setup: { recs: { [F.arg]: null } } }, 'Bill removed. Its past payments stay in Transactions.'); },
+  uselogged(id) { const t = S.tx.find(x => x.id === id), r = F.rec; remove({ [monthDoc(t.date)]: { tx: { [id]: { rec: r.id, due: F.due } } }, setup: { recs: { [r.id]: { k: r.k + 1 } } } }, 'Marked paid'); },
+  async cal(id) { const list = bills().filter(b => !id || b.r.id === id); if (list.length && await saveFile(id ? 'bill.ics' : 'bills.ics', calendar(list))) toast('If you saved it to Files, open it there to add the dates.'); },
+  bank() { open('bank'); }, pickbank() { if (F.acc) $('#i-file').click(); else sheet.querySelector('.err').textContent = 'Add an account first, on the Accounts page.'; }, flip() { F.flip = !F.flip; F.rows.forEach(x => x.amt = -x.amt); planBank(); showBank(); },
+  async undobank() { const b = F.before; try { await replaceAll(b); sheet.close(); toast('Import undone'); } catch (e) { sheet.querySelector('.err').textContent = 'The undo didn’t finish. Tap it again.'; } },
   stop(id) { remove({ setup: { recs: { [id]: null } } }, 'It won’t repeat any more'); },
   delcat() { remove({ setup: { cats: { [F.arg]: null } } }, 'Category deleted. Its transactions are now uncategorized.'); },
   delacct() { const n = S.tx.filter(t => t.acc === F.arg || t.to === F.arg).length + S.recs.filter(r => r.tpl.acc === F.arg || r.tpl.to === F.arg).length; if (n) sheet.querySelector('.err').textContent = 'This account still has transactions, so mark it closed instead.'; else remove({ setup: { accts: { [F.arg]: null } } }, 'Account deleted'); },
@@ -514,11 +743,14 @@ document.addEventListener('click', e => {
 document.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('g[data-a]')) { e.preventDefault(); ACT.group(e.target.dataset.a.slice(6)); } });
 document.addEventListener('input', e => {
   if (e.target.id === 'q') { query = e.target.value; shown = 150; $('#list').innerHTML = txList(); }
+  if (sheet.open && F.name === 'bill' && e.target.id === 'b-cat') F.touched = true;
   if (sheet.open && F.name === 'tx') { if (e.target.id === 't-cat') F.touched = true; if (e.target.id === 't-date' || e.target.id === 't-date2') { F.dated = true; $('#t-date').value = $('#t-date2').value = e.target.value; } if (e.target.id === 't-payee') fillFromPayee(e.target.value); syncTx(); }
 });
 document.addEventListener('change', async e => {
   const el = e.target;
   if (el.id === 'fa') { acctFilter = el.value; $('#list').innerHTML = txList(); }
+  if (sheet.open && F.name === 'bill') syncBill(el.id);
+  if (sheet.open && F.name === 'bank') bankChange(el);
   if (el.id === 'c-kind') $('#c-spend').hidden = el.value === 'in';
   if (el.id === 'cur') try { await write({ setup: { prefs: { cur: el.value } } }); toast('Currency changed'); } catch (x) { toast(why(x)); render(); }
   if (el.id === 'file' && el.files[0]) {
@@ -536,9 +768,10 @@ document.addEventListener('submit', async e => {
       navigator.storage?.persist?.().catch(() => {}); mode = 'live'; try { await write({ setup: starter(v.name.trim() || 'Checking', bal, v.cur) }); } catch (x) { mode = 'new'; throw x; }
       view = 'budget'; render(); toast('You’re set up. Tap a category to set its budget.'); return;
     }
+    if (F.name === 'bank') { if (F.before) return sheet.close(); btn.disabled = true; btn.textContent = 'Importing…'; await importBank(v); return; }
     if (v.name !== undefined && !v.name.trim()) throw 'Enter a name.';
     const patch = SAVE[F.name](v, f), edit = !!F.arg, name = F.name; btn.disabled = true; btn.textContent = 'Saving…';
-    const undo = await write(patch); sheet.close(); toast(name === 'tx' ? (edit ? 'Changes saved' : 'Added') : 'Saved', () => write(undo));
+    const undo = await write(patch); sheet.close(); toast(name === 'tx' ? (edit ? 'Changes saved' : 'Added') : name === 'paybill' ? 'Marked paid' : 'Saved', () => write(undo));
   } catch (x) { err.textContent = typeof x === 'string' ? x : x?.code ? why(x) : 'Something went wrong, so this was not saved.'; if (typeof x !== 'string' && !x?.code) console.error(x); btn.disabled = false; btn.textContent = label; err.scrollIntoView({ block: 'nearest' }); }
 });
 let rw = innerWidth; addEventListener('resize', () => { if (innerWidth !== rw) { rw = innerWidth; if (mode === 'live' || mode === 'sample') render(); } });
@@ -567,6 +800,9 @@ function sampleData() {
     put(d(12), 'out', 'Streaming bundle', 'subs', 2199); put(d(14), 'out', 'Everyday Superstore', 'groceries', 14250, { splits: [{ cat: 'groceries', amt: 9100 }, { cat: 'household', amt: 5150 }] }); put(d(16), 'move', '', '', 25000, { to: 'save' });
     put(d(18), 'out', 'Taqueria Sol', 'dining', w(3300, 6)); put(d(20), 'out', 'Fresh Fields Market', 'groceries', w(10400, 7)); put(d(21), 'out', 'Fuel Stop', 'transport', w(3900, 8)); put(d(23), 'out', 'Harbour Cinema', 'fun', w(2800, 9)); put(d(26), 'out', 'Insurance Direct', 'insurance', 11800);
   }
+  const from = n => { const d = new Date(); d.setDate(d.getDate() + n); return iso(d); }, rec = (id, payee, cat, amt, anchor, freq, bill) => s.recs[id] = { freq, anchor, k: 0, bill, tpl: { type: 'out', amt, payee, cat, splits: [], acc: 'main', to: '', note: '', debt: null } };
+  rec('b1', 'City Power', 'utilities', 9200, from(-1), 'month', { sub: false, auto: false, trial: null }); rec('b2', 'Fibre Home', 'phone', 8900, from(4), 'month', { sub: false, auto: false, trial: null });
+  rec('b3', 'Streaming bundle', 'subs', 2199, from(9), 'month', { sub: true, auto: true, trial: null }); rec('b4', 'Recipe app', 'subs', 5999, from(2), 'year', { sub: true, auto: true, trial: from(2) }); rec('b5', 'Maple Court Apartments', 'rent', 145000, from(16), 'month', { sub: false, auto: false, trial: null });
   put(now, 'out', 'Morning Bean Café', 'dining', 675); const y = new Date(); y.setDate(y.getDate() - 2); put(iso(y), 'out', 'Visa', 'debtpay', 12000, { debt: 'visa', note: 'Extra payment' });
   return out;
 }
